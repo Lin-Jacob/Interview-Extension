@@ -19,6 +19,7 @@ const STORAGE_DEFAULTS = {
   resolvedUsername: "",
   practiceDays: {},   // { "YYYY-MM-DD": task type } for each day the goal was met
   rampStartedAt: 0,
+  acRates: {},        // { slug: acceptance % } cached from LeetCode, for easier ramp Mediums
   solveLog: {},       // { slug: { ts, title, difficulty, topics } } first accepted solve
   lessonLog: {},      // { lessonId: [{ ts, score }] } graded system design quizzes
   behavioralLog: {},  // { questionId: [{ ts, score }] } graded behavioral answers
@@ -173,6 +174,22 @@ function rampCapsFor(s, goal, keep) {
   return caps;
 }
 
+// Acceptance rates of each topic's next Medium, looked up once per problem and
+// cached, so early ramp days can pick the easier Mediums. Offline: what's cached.
+async function acceptanceRates(s, exclude) {
+  const rates = { ...(s.acRates || {}) };
+  let changed = false;
+  for (const slug of Core.nextMediums(exclude)) {
+    if (typeof rates[slug] === "number") continue;
+    try {
+      const r = await LeetCode.acceptanceRate(slug);
+      if (r !== null) { rates[slug] = r; changed = true; }
+    } catch { break; /* offline: use what we have */ }
+  }
+  if (changed) { s.acRates = rates; await save({ acRates: rates }); }
+  return rates;
+}
+
 // `count` overrides the daily goal (SQL days add exactly one LeetCode problem).
 async function generatePicks(s, { keep = [], avoid = [], count = null } = {}) {
   const exclude = new Set([
@@ -190,12 +207,15 @@ async function generatePicks(s, { keep = [], avoid = [], count = null } = {}) {
     await save({ rampStartedAt: s.rampStartedAt });
   }
   const caps = rampCapsFor(s, goal, keep);
+  const gentle = !!caps && caps.includes("Medium") && Core.rampGentle(rampDaysDone(s));
+  const acRates = gentle ? await acceptanceRates(s, exclude) : {};
   // Skip problems LeetCode already marks as solved (works when signed in).
   for (let round = 0; round < 4 && picks.length < goal - keep.length; round++) {
     const batch = Core.pickDaily({
       strengths, exclude, assessment: s.assessment, covered, avoidTopics,
       count: goal - keep.length - picks.length,
-      caps: caps ? caps.slice(picks.length) : null
+      caps: caps ? caps.slice(picks.length) : null,
+      gentle, acRates
     });
     if (!batch.length) break;
     for (const p of batch) {
@@ -1012,6 +1032,13 @@ browser.runtime.onInstalled.addListener(async ({ reason }) => {
         await save({ settings: { ...fresh.settings, schedule: Core.DEFAULT_SETTINGS.schedule.slice() } });
       }
       await save({ migrations: { ...fresh.migrations, sqlDay: true } });
+    }
+    // 1.17: a slower ramp that starts at 1 Easy + 1 easier Medium. Restart it so
+    // someone already past the old Medium-heavy days lands back on that mix.
+    const again = await browser.storage.local.get({ migrations: {}, settings: null });
+    if (!again.migrations.slowRamp) {
+      const rampOn = !again.settings || again.settings.rampUp !== false;
+      await save({ migrations: { ...again.migrations, slowRamp: true }, ...(rampOn ? { rampStartedAt: Date.now() } : {}) });
     }
     // Re-pick today's problems so changes to how picks are made apply right away.
     const { rampStartedAt } = await browser.storage.local.get({ rampStartedAt: 0 });

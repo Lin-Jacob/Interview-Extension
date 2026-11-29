@@ -9,7 +9,7 @@ const LearnStep = require("../lib/learnstep.js");
 
 const ALL_LEETCODE = Array(7).fill("leetcode");
 
-function makeEnv({ acToday = [], native = null, settings = { dailyGoal: 2, schedule: ALL_LEETCODE }, dashboard = null } = {}) {
+function makeEnv({ acToday = [], native = null, settings = { dailyGoal: 2, schedule: ALL_LEETCODE }, dashboard = null, acRates = {} } = {}) {
   const store = settings ? { settings } : {};
   const sessionStore = {};
   const openTabs = {};
@@ -68,6 +68,7 @@ function makeEnv({ acToday = [], native = null, settings = { dailyGoal: 2, sched
       else if (q.includes("matchedUser")) data = { matchedUser: {
         tagProblemCounts: { advanced: [{ tagSlug: "dynamic-programming", problemsSolved: 3 }], intermediate: [{ tagSlug: "tree", problemsSolved: 25 }], fundamental: [{ tagSlug: "array", problemsSolved: 80 }] },
         submitStatsGlobal: { acSubmissionNum: [{ difficulty: "All", count: 110 }] } } };
+      else if (q.includes("acRate")) data = { question: { acRate: acRates[body.variables.titleSlug] ?? 50 } };
       else if (q.includes("question(")) data = { question: {
         questionFrontendId: "1", title: body.variables.titleSlug, titleSlug: body.variables.titleSlug, difficulty: "Medium",
         content: "<p>Given <code>nums</code>&nbsp;return...</p>", status: null, topicTags: [{ name: "Array", slug: "array" }] } };
@@ -266,21 +267,23 @@ test("Claude Code mode without the bridge explains the setup", async () => {
   assert.strictEqual(st.hints, 0, "a failed hint isn't counted");
 });
 
-test("warm-up: Easy-only picks at first, Mediums after a week of hitting the goal", async () => {
+test("warm-up: 1 Easy + an easier Medium at first, any Medium after two weeks", async () => {
   const env = makeEnv();
   let st = await env.msg({ type: "getState" });
   assert.ok(st.settings.rampUp);
-  assert.match(st.ramp.label, /day 1 of 42: Easy only/);
-  assert.ok(st.picks.every((p) => p.difficulty === "Easy"));
+  assert.match(st.ramp.label, /day 1 of 63: 1 Easy \+ 1 easier Medium/);
+  assert.deepStrictEqual(st.picks.map((p) => p.difficulty).sort(), ["Easy", "Medium"]);
+  // Rates were looked up and cached.
+  assert.strictEqual(typeof env.store.acRates["group-anagrams"], "number");
 
-  // Pretend the goal was met on 7 earlier days (day 8 has a Medium: even day).
+  // Pretend the goal was met on 14 earlier days: day 15, plain Medium slot.
   const days = {};
-  for (let i = 1; i <= 7; i++) days[`2000-01-0${i}`] = true;
+  for (let i = 1; i <= 14; i++) days[`2000-01-${String(i).padStart(2, "0")}`] = true;
   env.store.practiceDays = days;
   env.store.rampStartedAt = new Date(2000, 0, 1).getTime();
   env.store.daily = null;
   st = await env.msg({ type: "getState" });
-  assert.match(st.ramp.label, /day 8/);
+  assert.match(st.ramp.label, /day 15/);
   assert.deepStrictEqual(st.picks.map((p) => p.difficulty).sort(), ["Easy", "Medium"]);
 
   // Swapping the Medium keeps the day's mix.
@@ -298,7 +301,7 @@ test("warm-up: Easy-only picks at first, Mediums after a week of hitting the goa
   // Meeting today's goal records a practice day.
   await env.msg({ type: "accepted", slug: "two-sum" });
   await env.msg({ type: "accepted", slug: "valid-anagram" });
-  assert.ok(Object.keys(env.store.practiceDays).length === 8);
+  assert.ok(Object.keys(env.store.practiceDays).length === 15);
 });
 
 function learnNative(replies) {
@@ -531,6 +534,26 @@ test("LeetCode solves are logged for stats with hints", async () => {
   assert.strictEqual(stats.activity[0].difficulty, "Medium");
   assert.strictEqual(stats.activity[0].hints, 1);
   assert.strictEqual(stats.totals.noHintRate, 0);
+});
+
+test("update to 1.17 restarts the warm-up once so the day is 1 Easy + 1 Medium again", async () => {
+  const env = makeEnv();
+  // Already deep into the old ramp, where two Mediums a day showed up.
+  const days = {};
+  for (let i = 1; i <= 30; i++) days[`2000-01-${String(i).padStart(2, "0")}`] = true;
+  env.store.practiceDays = days;
+  env.store.rampStartedAt = new Date(2000, 0, 1).getTime();
+  env.store.migrations = { oneADay: true, sqlDay: true };
+  await env.listeners.installed({ reason: "update" });
+  const st = await env.msg({ type: "getState" });
+  assert.match(st.ramp.label, /day 1 of 63/);
+  assert.deepStrictEqual(st.picks.map((p) => p.difficulty).sort(), ["Easy", "Medium"]);
+  // Only once: later updates keep counting.
+  const startedAt = env.store.rampStartedAt;
+  env.store.rampStartedAt = new Date(2000, 0, 1).getTime();
+  await env.listeners.installed({ reason: "update" });
+  assert.notStrictEqual(env.store.rampStartedAt, startedAt);
+  assert.strictEqual(env.store.rampStartedAt, new Date(2000, 0, 1).getTime());
 });
 
 test("update to 1.4 moves to one a day once and keeps a custom goal after", async () => {
