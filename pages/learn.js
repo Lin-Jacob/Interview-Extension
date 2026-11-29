@@ -111,6 +111,8 @@ function renderBehavioral(st) {
   box.value = (st.answers && st.answers[0]) || draft(0);
   box.addEventListener("input", () => saveDraft(0, box.value));
   const card = el("div", { class: "card" },
+    st.item.scenario ? el("p", {}, el("strong", {}, "Scenario: "), st.item.scenario) : null,
+    st.item.scenario ? el("p", { class: "muted small" }, "Answer as if this happened to you, or swap in a real story of your own.") : null,
     el("p", {}, el("strong", {}, "Tip: "), st.item.tip),
     el("p", { class: "muted small" }, "For stories, use STAR: Situation, Task, Action (most of the answer, and say \"I\", not \"we\"), Result."),
     box);

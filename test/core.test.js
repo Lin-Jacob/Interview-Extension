@@ -355,3 +355,18 @@ test("day start hour can be changed and is clamped", () => {
     Core.setDayStartHour(5);
   }
 });
+
+test("every behavioral question has a short fixed scenario", () => {
+  const { BEHAVIORAL, BEHAVIORAL_SCENARIOS } = require("../lib/curriculum.js");
+  assert.deepStrictEqual(Object.keys(BEHAVIORAL_SCENARIOS).sort(), BEHAVIORAL.map((q) => q.id).sort());
+  for (const q of BEHAVIORAL) {
+    assert.ok(q.scenario.length > 40 && q.scenario.split(/\s+/).length <= 60, q.id);
+  }
+});
+
+test("behavioral prompt includes the scenario when there is one", () => {
+  const P = require("../lib/prompts.js");
+  const p = P.behavioralPrompt({ question: "Q?", tip: "T", scenario: "You broke staging.", answer: "A" });
+  assert.match(p, /Practice scenario[^\n]*You broke staging\./);
+  assert.doesNotMatch(P.behavioralPrompt({ question: "Q?", tip: "T", answer: "A" }), /scenario|\n\n\n/);
+});

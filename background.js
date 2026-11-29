@@ -899,7 +899,7 @@ async function gradeBehavioral({ id, answer, reply }) {
   const convo = {};
   const { ask, text } = await claudeTurn(convo, {
     system: COACH_SYSTEM,
-    prompt: Prompts.behavioralPrompt({ question: q.question, tip: q.tip, answer })
+    prompt: Prompts.behavioralPrompt({ question: q.question, tip: q.tip, scenario: q.scenario, answer })
   }, reply);
   if (ask) return { ask };
   const grade = parseJsonReply(text);
