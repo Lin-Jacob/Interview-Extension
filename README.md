@@ -114,9 +114,12 @@ into, and **API key** answers in the panel and is billed per use.
 - **Assessment:** starts on install. It pulls your per-topic solve counts from LeetCode, then assigns one
   problem from each of 17 core topics, least-practiced topics first. Your LeetCode days come from it;
   the dashboard lists the rest if you want to go faster.
-- **Warm-up ramp (on by default):** week 1 is Easy only. Days 8–14 add an occasional Medium,
-  days 15–28 are half Medium, and days 29–42 are Medium. Hards return after day 42.
-  Only days you hit your goal count, so skipped days don't speed it up. Toggle it in settings.
+- **Warm-up ramp (on by default):** half of the picks are Medium from day 1, so a two-problem day
+  is 1 Easy + 1 Medium (with one problem a day, a Medium every other day). Days 1–14 use the
+  easier Mediums (the most accepted next Medium among your four weakest topics), days 15–35 any
+  Medium, days 36–49 add a second Medium one day in four, and days 50–63 every other day.
+  Hards return after day 63. Only LeetCode days you hit your goal count, so skipped days don't
+  speed it up. Toggle it in settings.
 - **Strengths:** each topic's score blends LeetCode history with how you do here: a clean solve scores
   100%, each hint costs 12%, a revealed solution scores 0. After the assessment, daily picks target your
   weakest topics at a matching difficulty (Easy below 35%, Medium below 70%, Hard above).

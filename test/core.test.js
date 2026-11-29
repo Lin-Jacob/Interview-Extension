@@ -124,18 +124,52 @@ test("problems outside the curated list map to topics by tag", () => {
   assert.deepStrictEqual(Core.topicsForProblem("some-new-problem", ["trie", "string"]), ["tries"]);
 });
 
-test("warm-up ramp: Easy first week, Mediums phase in, Hards only after day 42", () => {
+test("warm-up ramp: 1 Easy + 1 Medium for weeks, second Medium eased in, Hards after day 63", () => {
   const caps = (done) => Core.rampCaps(done, 2);
-  for (let d = 0; d < 7; d++) assert.deepStrictEqual(caps(d), ["Easy", "Easy"], `day ${d + 1}`);
-  assert.deepStrictEqual(caps(7), ["Easy", "Medium"]);   // day 8
-  assert.deepStrictEqual(caps(8), ["Easy", "Easy"]);     // day 9
-  assert.deepStrictEqual(caps(14), ["Easy", "Medium"]);  // day 15
-  assert.deepStrictEqual(caps(27), ["Easy", "Medium"]);  // day 28
-  assert.deepStrictEqual(caps(28), ["Medium", "Medium"]); // day 29
-  assert.deepStrictEqual(caps(41), ["Medium", "Medium"]); // day 42
-  assert.strictEqual(caps(42), null);                    // day 43: normal
-  assert.match(Core.rampStage(0).label, /day 1 of 42: Easy only/);
-  assert.strictEqual(Core.rampStage(42), null);
+  const mediums = (done) => caps(done).filter((d) => d === "Medium").length;
+  for (let d = 0; d < 35; d++) assert.deepStrictEqual(caps(d), ["Easy", "Medium"], `day ${d + 1}`);
+  // Days 36-49: two Mediums one day in four.
+  const mid = [];
+  for (let d = 35; d < 49; d++) mid.push(mediums(d));
+  assert.ok(mid.every((n) => n === 1 || n === 2));
+  assert.ok(mid.filter((n) => n === 2).length >= 3 && mid.filter((n) => n === 2).length <= 4, mid.join(""));
+  for (let d = 35; d < 48; d++) assert.ok(!(mid[d - 35] === 2 && mid[d - 34] === 2), "never two heavy days in a row");
+  // Days 50-63: every other day.
+  const late = [];
+  for (let d = 49; d < 63; d++) late.push(mediums(d));
+  assert.strictEqual(late.filter((n) => n === 2).length, 7, late.join(""));
+  assert.strictEqual(caps(63), null); // day 64: normal
+  // Never an all-Medium-plus day during the ramp, and never Hard.
+  for (let d = 0; d < 63; d++) assert.ok(caps(d).every((c) => c === "Easy" || c === "Medium"));
+  // One a day: a Medium every other day.
+  const one = [];
+  for (let d = 0; d < 10; d++) one.push(Core.rampCaps(d, 1)[0]);
+  assert.strictEqual(one.filter((c) => c === "Medium").length, 5);
+  assert.ok(Core.rampGentle(0) && Core.rampGentle(13) && !Core.rampGentle(14));
+  assert.match(Core.rampStage(0).label, /day 1 of 63: 1 Easy \+ 1 easier Medium/);
+  assert.strictEqual(Core.rampStage(63), null);
+});
+
+test("gentle ramp slots take the most accepted next Medium among the weakest topics", () => {
+  const strengths = Core.topicStrengths({}, {});
+  const done = { startedAt: 0, completedAt: 1 };
+  const ordered = strengths.slice().sort((a, b) => a.strength - b.strength);
+  const byId = Object.fromEntries(TOPICS.map((t) => [t.id, t]));
+  const nextMedium = (id) => byId[id].problems.find((p) => p[1] === "Medium")[0];
+  const third = ordered[2].id;
+  const sixth = ordered[5].id; // ordered[0] gets the Easy, so the 4 weakest left are 1-4
+  const acRates = Object.fromEntries(ordered.map((s) => [nextMedium(s.id), 40]));
+  acRates[nextMedium(third)] = 70;
+  acRates[nextMedium(sixth)] = 95; // outside the 4 weakest left: not considered
+  const [easy, med] = Core.pickDaily({ strengths, assessment: done, count: 2, caps: ["Easy", "Medium"], gentle: true, acRates });
+  assert.strictEqual(easy.difficulty, "Easy");
+  assert.strictEqual(med.difficulty, "Medium");
+  assert.strictEqual(med.slug, nextMedium(third));
+  assert.match(med.reason, /easier Medium/);
+  // No rates (offline): the weakest unused topic's first Medium, like before.
+  const [, plain] = Core.pickDaily({ strengths, assessment: done, count: 2, caps: ["Easy", "Medium"], gentle: true });
+  assert.strictEqual(plain.slug, nextMedium(ordered.find((s) => s.id !== easy.topicId).id));
+  assert.ok(Core.nextMediums().includes("group-anagrams"));
 });
 
 test("ramp caps keep picks at or below the allowed difficulty", () => {
