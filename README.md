@@ -40,7 +40,7 @@ and the answer shows up in the extension.
 3. Restart Firefox. In the extension settings, keep "On this computer" selected, pick your AI tool, and click **Test connection**.
 
 Both tools get exactly the same prompts (all of them live in `lib/prompts.js`), and the practice itself
-comes from the extension, not the AI: the LeetCode problems, the fixed three-question quiz for every
+comes from the extension, not the AI: the LeetCode problems, the fixed quiz for every
 system design lesson (`lib/quizzes.js`) and the behavioral question bank. So two friends on different
 tools answer the same questions; only the wording of each lesson's reading and feedback differs.
 
@@ -97,8 +97,16 @@ into, and **API key** answers in the panel and is billed per use.
   tutor works on them too.
 - **System design lessons:** 49 lessons in order, from how the web works through caching, databases,
   SQL, schema design, query performance, queues and consistency to case studies (URL shortener, chat, news feed, payments) and team practices.
-  Claude writes each one as a short 2–3 minute reading with 3 quiz questions; you type answers and Claude grades them.
-  Lessons under 60% come back for review two weeks later; in the meantime you get new lessons.
+  Claude writes each one as a short 2–3 minute reading, with architecture diagrams drawn by the extension
+  (the AI describes boxes and arrows; no ASCII art). Each lesson has a fixed interactive quiz of 6–7 questions:
+  multiple choice, drag into order, drag to match, complete the diagram and estimates are checked instantly in
+  the extension; 1–2 written answers (and, on case studies, a design on the built-in drawing board, or a pasted
+  picture) are graded by the AI. Lessons under 60% come back two weeks later with new questions the AI builds
+  from your saved answers; in the meantime you get new lessons.
+- **Mixed review ("design a system together"):** every 4th design day (configurable in settings) replaces a new
+  lesson. The AI picks a real system (URL shortener, chat app…) that uses 2–3 of your past lessons, weakest first.
+  You see the full architecture, click into each part for a refresher and questions built from your old answers,
+  then extend the design on the drawing board.
   An "Ask Claude" chat sits beside each lesson for questions about it. Until your quiz is graded it explains
   the ideas but won't write your quiz answers; after grading it can walk through the model answers.
 - **Behavioral practice:** 30 questions, including communication ones like "explain a hash map to a

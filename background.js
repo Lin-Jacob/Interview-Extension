@@ -1,4 +1,4 @@
-/* global Core, LeetCode, Claude, Prompts, Share, TOPICS, DESIGN_LESSONS, BEHAVIORAL, LESSON_QUIZZES */
+/* global Core, LeetCode, Claude, Prompts, Share, Quiz, Diagram, TOPICS, DESIGN_LESSONS, BEHAVIORAL, LESSON_QUIZZES */
 // Background event page: syncs solves from LeetCode, blocks sites until the
 // daily goal is met, picks problems from weak topics, and talks to Claude.
 
@@ -24,6 +24,7 @@ const STORAGE_DEFAULTS = {
   lessonLog: {},      // { lessonId: [{ ts, score }] } graded system design quizzes
   behavioralLog: {},  // { questionId: [{ ts, score }] } graded behavioral answers
   learnSessions: {},  // "design:<id>" / "behavioral:<id>" -> lesson text, answers, grade, Claude conversation
+  lessonAttempts: {}, // { lessonId: [{ ts, questions, answers, results, score }] } last graded quizzes, for review questions
   gameGuard: null,    // last report to the game blocker: { at, enabled, done, guard, error }
   share: { at: 0, error: "", done: null, key: "" }, // shared dashboard: last push
   migrations: {}
@@ -263,7 +264,7 @@ function stalePickedReview(s, type) {
   if (type !== "design" || !s.daily.review) return false;
   const start = Core.startOfDay();
   if (Object.values(s.lessonLog || {}).flat().some((e) => e.ts >= start)) return false;
-  return Core.nextLesson(s.lessonLog).item.id !== s.daily.itemId;
+  return Core.nextLesson(s.lessonLog, Date.now(), { mixedEvery: s.settings.mixedReviewEvery }).item.id !== s.daily.itemId;
 }
 
 async function ensureDaily() {
@@ -283,9 +284,10 @@ async function ensureDaily() {
   } else if (type === "sql") {
     daily = { date: Core.dateKey(), type, picks: await sqlDayPicks(s) };
   } else {
-    const { item, review } = type === "design" ? Core.nextLesson(s.lessonLog) : Core.nextBehavioral(s.behavioralLog);
+    const { item, review, mixed } = type === "design" ? Core.nextLesson(s.lessonLog, Date.now(), { mixedEvery: s.settings.mixedReviewEvery }) : Core.nextBehavioral(s.behavioralLog);
     // Keep yesterday's LeetCode topics so tomorrow's picks can avoid repeating them.
     daily = { date: Core.dateKey(), type, itemId: item.id, review, picks: s.daily && s.daily.picks ? s.daily.picks : [] };
+    if (mixed) daily.mixed = mixed;
   }
   await save({ daily });
   return daily;
@@ -695,23 +697,25 @@ async function getStats() {
 // One conversation turn through whichever route the settings choose. `convo`
 // holds the route's state ({ sessionId } for Claude Code, { messages } for the
 // API) and is updated in place.
-async function converse(convo, { system, prompt, effort = "medium" }) {
+async function converse(convo, { system, prompt, images, effort = "medium" }) {
   const s = await load(["settings"]);
   const mode = s.settings.helpMode;
   if (mode === "claudecode") {
     let r;
     if (convo.sessionId) {
-      try { r = await nativeCall({ type: "ask", provider: aiTool(s.settings), system, prompt, sessionId: convo.sessionId }); }
+      try { r = await nativeCall({ type: "ask", provider: aiTool(s.settings), system, prompt, images, sessionId: convo.sessionId }); }
       catch (e) { if (!/conversation|session/i.test(e.message)) throw e; }
     }
-    if (!r) r = await nativeCall({ type: "ask", provider: aiTool(s.settings), system, prompt: (convo.context ? convo.context + "\n\n" : "") + prompt });
+    if (!r) r = await nativeCall({ type: "ask", provider: aiTool(s.settings), system, images, prompt: (convo.context ? convo.context + "\n\n" : "") + prompt });
     convo.sessionId = r.sessionId;
     return r.text;
   }
   if (mode === "api") {
-    const messages = (convo.messages || []).concat([{ role: "user", content: prompt }]);
+    // Pictures go in the API request but not the saved conversation, to keep storage small.
+    const content = images && images.length ? Claude.withImages(prompt, images) : prompt;
+    const messages = (convo.messages || []).concat([{ role: "user", content }]);
     const r = await Claude.send({ apiKey: s.settings.apiKey, model: s.settings.model, system, messages, effort });
-    convo.messages = messages.concat([r.assistantMessage]);
+    convo.messages = messages.slice(0, -1).concat([{ role: "user", content: prompt + (content !== prompt ? `\n\n(${images.length} picture(s) attached)` : "") }, r.assistantMessage]);
     return r.text;
   }
   throw new Error("Lessons and grading need an AI to answer here. In settings, choose \"Claude Code or ChatGPT (Codex) on this computer\" (your Pro or Plus plan) or an API key.");
@@ -732,25 +736,27 @@ function parseJsonReply(text) {
 // longer than Firefox keeps an idle event page alive (which lost the result
 // before it was saved), so the first call returns { ask } and the learn page
 // runs it through the bridge (lib/learnstep.js) and calls again with `reply`.
-async function claudeTurn(convo, { system, prompt }, reply) {
+async function claudeTurn(convo, { system, prompt, images }, reply) {
   if (reply) {
     if (reply.sessionId) convo.sessionId = reply.sessionId;
     return { text: String(reply.text || "") };
   }
   const { settings } = await load(["settings"]);
   if (settings.helpMode === "claudecode") {
-    return { ask: { system, prompt, sessionId: convo.sessionId || null, context: convo.context || "", provider: aiTool(settings) } };
+    const ask = { system, prompt, sessionId: convo.sessionId || null, context: convo.context || "", provider: aiTool(settings) };
+    if (images && images.length) ask.images = images;
+    return { ask };
   }
-  return { text: await converse(convo, { system, prompt }) };
+  return { text: await converse(convo, { system, prompt, images }) };
 }
 
 // The prompt wording is in lib/prompts.js, shared by every AI tool.
 const { LESSON_SYSTEM, COACH_SYSTEM, LESSON_CHAT_SYSTEM } = Prompts;
 
 // The fixed quiz for a lesson (lib/quizzes.js), the same whichever AI writes it.
-function lessonQuiz(id) { return (LESSON_QUIZZES[id] || []).slice(); }
+function lessonQuiz(id) { return Quiz.normalizeAll(LESSON_QUIZZES[id]); }
 
-function lessonById(id) { return DESIGN_LESSONS.find((l) => l.id === id); }
+function lessonById(id) { return id === Core.MIXED_ID ? Core.MIXED_REVIEW : DESIGN_LESSONS.find((l) => l.id === id); }
 function questionById(id) { return BEHAVIORAL.find((q) => q.id === id); }
 
 async function updateLearnSession(key, patch) {
@@ -760,6 +766,26 @@ async function updateLearnSession(key, patch) {
   for (const old of keys.slice(30)) delete next[old];
   await save({ learnSessions: next });
   return next[key];
+}
+
+// Saved graded quizzes for a lesson, oldest first. Quizzes graded before 1.19
+// only live in the lesson's last session, so that counts too.
+function pastAttempts(s, id) {
+  const saved = (s.lessonAttempts || {})[id] || [];
+  if (saved.length) return saved;
+  const old = (s.learnSessions || {})[`design:${id}`];
+  if (old && old.grade && old.answers && old.questions) {
+    return [{ ts: old.updatedAt || old.createdAt || 0, questions: Quiz.normalizeAll(old.questions), answers: old.answers, results: old.grade.results || [], score: old.grade.score || 0 }];
+  }
+  return [];
+}
+
+// The lessons a mixed review covers: today's pick, the one saved with the
+// session, or a fresh pick.
+function mixedLessonIds(s) {
+  const session = (s.learnSessions || {})[`design:${Core.MIXED_ID}`] || {};
+  const ids = (s.daily && s.daily.type === "design" && s.daily.itemId === Core.MIXED_ID && s.daily.mixed) || session.mixed || Core.mixedReviewLessons(s.lessonLog);
+  return ids.filter((id) => DESIGN_LESSONS.some((l) => l.id === id));
 }
 
 // Today's item for a type, or a specific item (`id`), or the next one for extra practice.
@@ -780,41 +806,129 @@ async function getLearn({ type, id, next }) {
     itemId = (alt || pick.item).id;
     review = alt ? false : pick.review;
   }
+  if (type === "design" && itemId === Core.MIXED_ID) review = true;
   const item = type === "design" ? lessonById(itemId) : questionById(itemId);
   if (!item) throw new Error("Unknown lesson.");
   const session = s.learnSessions[`${type}:${itemId}`] || {};
   const fresh = session.createdAt && Core.dateKey(session.createdAt) === Core.dateKey() ? session : {};
   const history = (log[itemId] || []).map((e) => ({ ts: e.ts, score: e.score }));
   const progress = progressFrom(s);
-  return {
+  const out = {
     type, item, review, history,
     isToday: !!(s.daily && s.daily.type === type && s.daily.itemId === itemId),
-    body: fresh.body || null, questions: fresh.questions || null,
+    body: fresh.body || null, questions: fresh.questions ? Quiz.normalizeAll(fresh.questions) : null,
     answers: fresh.answers || null, grade: fresh.grade || null,
+    sessionId: fresh.createdAt || null, aiQuiz: !!fresh.aiQuiz, walkthrough: fresh.walkthrough || null,
     chat: fresh.chat || [],
     helpMode: s.settings.helpMode, aiName: aiName(s.settings), progress,
-    position: type === "design" ? DESIGN_LESSONS.findIndex((l) => l.id === itemId) + 1 : null,
+    position: type === "design" && itemId !== Core.MIXED_ID ? DESIGN_LESSONS.findIndex((l) => l.id === itemId) + 1 : null,
     total: type === "design" ? DESIGN_LESSONS.length : BEHAVIORAL.length
   };
+  if (type === "design" && itemId === Core.MIXED_ID) {
+    out.covers = (fresh.mixed || mixedLessonIds(s)).map((x) => lessonById(x)).filter(Boolean).map((l) => l.title);
+  } else if (type === "design") {
+    out.pastAttempts = pastAttempts(s, itemId).length;
+  }
+  return out;
+}
+
+// Splits a reply into the lesson Markdown and the quiz in the ```json block at its end.
+function splitLessonAndQuiz(text) {
+  const t = String(text || "");
+  const at = t.lastIndexOf("```json");
+  if (at < 0) {
+    // No fence: maybe the JSON object is just at the end.
+    const q = t.lastIndexOf("{\"quiz\"");
+    if (q < 0) return { body: lessonBody(t), quiz: [] };
+    let quiz = [];
+    try { quiz = parseJsonReply(t.slice(q)).quiz || []; } catch { /* no quiz */ }
+    return { body: lessonBody(t.slice(0, q)), quiz: Quiz.normalizeAll(quiz) };
+  }
+  let quiz = [];
+  try { quiz = parseJsonReply(t.slice(at)).quiz || []; } catch { /* no quiz */ }
+  return { body: lessonBody(t.slice(0, at)), quiz: Quiz.normalizeAll(quiz) };
+}
+
+// A usable AI-written quiz has a few auto-checked questions and at most 2
+// written ones, so the AI can't turn it back into an essay test.
+function usableAiQuiz(quiz) {
+  const ai = quiz.filter(Quiz.isAiGraded).length;
+  return quiz.length >= 4 && quiz.length - ai >= 3 ? quiz.slice(0, 10) : null;
 }
 
 async function generateLesson({ id, review, reply }) {
   const lesson = lessonById(id);
   if (!lesson) throw new Error("Unknown lesson.");
-  const questions = lessonQuiz(id);
-  if (!questions.length) throw new Error("This lesson has no quiz yet.");
+  const s = await load();
+  const mixed = id === Core.MIXED_ID ? mixedLessonIds(s) : null;
+  if (mixed && mixed.length < 2) throw new Error("Mixed review needs at least two finished lessons.");
+  const attempts = mixed ? [] : pastAttempts(s, id);
+  // First attempts get the fixed quiz. Reviews (with saved answers) and mixed
+  // reviews get a new quiz the AI writes from the old answers.
+  const aiQuiz = !!mixed || (!!review && attempts.length > 0);
+  const fixed = mixed ? mixed.flatMap((x) => lessonQuiz(x).filter((q) => !Quiz.isAiGraded(q)).slice(0, 3)) : lessonQuiz(id);
+  if (!fixed.length) throw new Error("This lesson has no quiz yet.");
+  let prompt;
+  if (mixed) {
+    const st = s;
+    prompt = Prompts.walkthroughPrompt({ items: mixed.map((x) => ({ lesson: lessonById(x), attempt: pastAttempts(st, x).slice(-1)[0] || null })) });
+  } else if (aiQuiz) {
+    prompt = Prompts.reviewLessonPrompt({ lesson, attempts });
+  } else {
+    prompt = Prompts.lessonPrompt({ lesson, questions: fixed, review });
+  }
   const convo = {};
-  const { ask, text } = await claudeTurn(convo, {
-    system: LESSON_SYSTEM,
-    prompt: Prompts.lessonPrompt({ lesson, questions, review })
-  }, reply);
+  const { ask, text } = await claudeTurn(convo, { system: LESSON_SYSTEM, prompt }, reply);
   if (ask) return { ask };
-  const body = lessonBody(text);
+  let body;
+  let questions = fixed;
+  let wroteQuiz = false;
+  let walkthrough = null;
+  if (mixed) {
+    ({ walkthrough, questions, body } = parseWalkthrough(text, mixed));
+    wroteQuiz = true;
+  } else if (aiQuiz) {
+    const split = splitLessonAndQuiz(text);
+    body = split.body;
+    const quiz = usableAiQuiz(split.quiz);
+    if (quiz) { questions = quiz; wroteQuiz = true; }
+  } else {
+    body = lessonBody(text);
+  }
   if (!body) throw new Error("The AI's lesson was empty. Try again.");
   // If the conversation is lost before grading, this context lets a new one grade fairly.
   convo.context = Prompts.lessonContext({ body, questions });
-  await updateLearnSession(`design:${id}`, { createdAt: Date.now(), body, questions, answers: null, grade: null, convo, chat: null, chatConvo: null });
+  await updateLearnSession(`design:${id}`, { createdAt: Date.now(), body, questions, aiQuiz: wroteQuiz, mixed: mixed || null, walkthrough, answers: null, grade: null, convo, chat: null, chatConvo: null });
   return getLearn({ type: "design", id });
+}
+
+// A mixed review's "design a system together" reply: the architecture, the
+// parts to click into with their questions, and the drawing-board task.
+// Returns { walkthrough, questions, body }; questions are all parts' questions
+// in order, then the final design task.
+function parseWalkthrough(text, lessonIds) {
+  const raw = parseJsonReply(text);
+  const diagram = Diagram.normalize(raw.diagram);
+  if (!diagram) throw new Error("The AI's design had no diagram. Try again.");
+  const nodeIds = new Set(diagram.nodes.map((n) => n.id));
+  const questions = [];
+  const parts = [];
+  for (const p of Array.isArray(raw.parts) ? raw.parts : []) {
+    if (!p || !nodeIds.has(String(p.node)) || parts.some((x) => x.node === String(p.node))) continue;
+    const qs = Quiz.normalizeAll(p.quiz).filter((q) => q.type !== "draw").slice(0, 3);
+    const idx = qs.map((q) => questions.push(q) - 1);
+    parts.push({
+      node: String(p.node), title: String(p.title || p.node).slice(0, 60),
+      lesson: lessonIds.includes(p.lesson) ? p.lesson : null,
+      body: lessonBody(String(p.body || "")), questions: idx
+    });
+  }
+  if (parts.length < 2 || questions.length < 3) throw new Error("The AI's design walkthrough was incomplete. Try again.");
+  const finalQ = String((raw.final && raw.final.q) || "").trim();
+  const finalIndex = finalQ ? questions.push({ type: "draw", q: finalQ }) - 1 : null;
+  const walkthrough = { system: String(raw.system || "a system").slice(0, 60), intro: lessonBody(String(raw.intro || "")), diagram, parts, finalIndex };
+  const body = [`# Designing ${walkthrough.system}`, walkthrough.intro, ...parts.map((p) => `## ${p.title}\n\n${p.body}`)].join("\n\n");
+  return { walkthrough, questions, body };
 }
 
 // The lesson is plain Markdown. Some tools wrap it in a code fence or, out of
@@ -829,23 +943,73 @@ function lessonBody(text) {
   return t;
 }
 
+// Checks the auto-graded answers here, and builds the prompt for the written
+// and diagram ones. Returns { results, aiItems, images }.
+function checkQuiz(questions, answers) {
+  const results = [];
+  const aiItems = [];
+  const images = [];
+  questions.forEach((q, i) => {
+    const a = (answers || [])[i];
+    if (!Quiz.isAiGraded(q)) {
+      const r = Quiz.scoreLocal(q, a);
+      const full = r.score === 1;
+      results[i] = {
+        score: Math.round(r.score * 10),
+        feedback: Quiz.answered(q, a) ? (q.why || "") : "No answer.",
+        modelAnswer: full ? "" : Quiz.correctText(q),
+        auto: true
+      };
+    } else if (!Quiz.answered(q, a)) {
+      results[i] = { score: 0, feedback: "No answer.", modelAnswer: "" };
+    } else {
+      const item = { n: i + 1, question: q, answer: Quiz.answerText(q, a), image: 0 };
+      if (q.type === "draw" && a && typeof a.image === "string" && a.image.startsWith("data:image/")) {
+        images.push(a.image);
+        item.image = images.length;
+      }
+      aiItems.push(item);
+    }
+  });
+  return { results, aiItems, images };
+}
+
 async function gradeLesson({ id, answers, reply }) {
   const { learnSessions } = await load(["learnSessions"]);
   const session = learnSessions[`design:${id}`];
   if (!session || !session.questions) throw new Error("Open the lesson first.");
+  const questions = Quiz.normalizeAll(session.questions);
+  const { results, aiItems, images } = checkQuiz(questions, answers);
   const convo = { ...(session.convo || {}) };
-  const { ask, text } = await claudeTurn(convo, {
-    system: LESSON_SYSTEM,
-    prompt: Prompts.gradeLessonPrompt({ questions: session.questions, answers })
-  }, reply);
-  if (ask) return { ask };
-  const grade = parseJsonReply(text);
-  const scores = (grade.results || []).map((r) => Math.max(0, Math.min(10, Number(r.score) || 0)));
-  if (!scores.length) throw new Error("The AI's grade was incomplete. Try again.");
-  grade.score = scores.reduce((a, b) => a + b, 0) / (scores.length * 10);
+  let summary = "";
+  if (aiItems.length) {
+    const { ask, text } = await claudeTurn(convo, {
+      system: LESSON_SYSTEM,
+      prompt: Prompts.gradeLessonPrompt({ items: aiItems }),
+      images
+    }, reply);
+    if (ask) return { ask };
+    const g = parseJsonReply(text);
+    const got = Array.isArray(g.results) ? g.results : [];
+    aiItems.forEach((it, k) => {
+      const r = got.find((x) => Number(x && x.n) === it.n) || got[k];
+      if (!r) throw new Error("The AI's grade was incomplete. Try again.");
+      results[it.n - 1] = { score: Math.max(0, Math.min(10, Math.round(Number(r.score) || 0))), feedback: String(r.feedback || ""), modelAnswer: String(r.modelAnswer || "") };
+    });
+    summary = String(g.summary || "");
+  }
+  const score = results.reduce((a, r) => a + r.score, 0) / (questions.length * 10);
+  const grade = { results, score, summary: summary || Prompts.summaryNote(score) };
   await updateLearnSession(`design:${id}`, { answers, grade, convo });
-  const { lessonLog } = await load(["lessonLog"]);
-  await save({ lessonLog: { ...lessonLog, [id]: (lessonLog[id] || []).concat([{ ts: Date.now(), score: grade.score }]) } });
+  const s = await load(["lessonLog", "lessonAttempts"]);
+  const ts = Date.now();
+  const entry = { ts, score };
+  if (id === Core.MIXED_ID && session.mixed) entry.lessons = session.mixed;
+  const attempt = { ts, questions, answers: questions.map((q, i) => Quiz.storableAnswer(q, (answers || [])[i])), results: results.map(({ score: sc, feedback }) => ({ score: sc, feedback })), score };
+  await save({
+    lessonLog: { ...s.lessonLog, [id]: (s.lessonLog[id] || []).concat([entry]) },
+    lessonAttempts: { ...s.lessonAttempts, [id]: (s.lessonAttempts[id] || []).concat([attempt]).slice(-3) }
+  });
   await afterStateChange();
   return getLearn({ type: "design", id });
 }
@@ -956,6 +1120,7 @@ async function saveSettings(patch) {
   settings.aiTool = aiTool(settings);
   settings.dailyGoal = Math.min(10, Math.max(1, Number(settings.dailyGoal) || 1));
   settings.dayStartHour = Core.setDayStartHour(settings.dayStartHour);
+  settings.mixedReviewEvery = [0, 3, 4, 5, 6].includes(Number(settings.mixedReviewEvery)) ? Number(settings.mixedReviewEvery) : Core.DEFAULT_SETTINGS.mixedReviewEvery;
   if (!Array.isArray(settings.schedule) || settings.schedule.length !== 7) settings.schedule = Core.DEFAULT_SETTINGS.schedule;
   settings.schedule = settings.schedule.map((t) => (Core.TASK_TYPES.includes(t) ? t : "leetcode"));
   const scheduleChanged = JSON.stringify(settings.schedule) !== JSON.stringify(s.settings.schedule);

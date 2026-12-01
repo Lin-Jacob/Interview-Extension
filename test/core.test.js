@@ -304,14 +304,20 @@ test("SQL problems: study-plan order, tagged as SQL, skipped once solved", () =>
   assert.strictEqual(new Set(SQL_PROBLEMS.map((p) => p.slug)).size, 50);
 });
 
-test("every system design lesson has a fixed three-question quiz", () => {
+test("every system design lesson has a fixed interactive quiz", () => {
   const L = require("../lib/curriculum.js").DESIGN_LESSONS;
   const { LESSON_QUIZZES } = require("../lib/quizzes.js");
+  const Quiz = require("../lib/quiz.js");
   assert.deepStrictEqual(Object.keys(LESSON_QUIZZES).sort(), L.map((l) => l.id).sort());
   for (const l of L) {
-    const q = LESSON_QUIZZES[l.id];
-    assert.strictEqual(q.length, 3, l.id);
-    assert.ok(q.every((x) => typeof x === "string" && x.length > 20), l.id);
+    const raw = LESSON_QUIZZES[l.id];
+    const qs = Quiz.normalizeAll(raw);
+    assert.strictEqual(qs.length, raw.length, `${l.id}: every question is valid`);
+    const ai = qs.filter(Quiz.isAiGraded).length;
+    assert.ok(ai >= 1 && ai <= 2, `${l.id}: 1-2 written or design questions`);
+    assert.ok(qs.length - ai >= 3, `${l.id}: at least 3 checked right away`);
+    assert.ok(qs.some((q) => q.type === "mc"), `${l.id}: has multiple choice`);
+    assert.ok(qs.some((q) => ["order", "match", "fill", "estimate"].includes(q.type)), `${l.id}: has an interactive question`);
   }
 });
 
