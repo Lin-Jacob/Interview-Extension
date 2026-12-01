@@ -84,7 +84,7 @@ function makeEnv({ acToday = [], native = null, settings = { dailyGoal: 2, sched
   };
   const ctx = vm.createContext({ browser, fetch, console, URL, setTimeout: () => {}, Date, Math, JSON, Promise });
   ctx.globalThis = ctx;
-  for (const f of ["lib/topics.js", "lib/curriculum.js", "lib/quizzes.js", "lib/prompts.js", "lib/core.js", "lib/leetcode.js", "lib/claude.js", "lib/share.js", "background.js"]) {
+  for (const f of ["lib/topics.js", "lib/curriculum.js", "lib/quizzes.js", "lib/diagram.js", "lib/quiz.js", "lib/prompts.js", "lib/core.js", "lib/leetcode.js", "lib/claude.js", "lib/share.js", "background.js"]) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, "..", f), "utf8"), ctx, { filename: f });
   }
   const msg = async (m) => {
@@ -332,7 +332,7 @@ test("system design day: lesson, graded quiz, goal met, stats", async () => {
     settings: { dailyGoal: 2, schedule: Array(7).fill("design") },
     native: learnNative((m) => m.prompt.includes("Write today's lesson")
       ? "Sure!\n```json\n" + JSON.stringify({ body: "# DNS\nIt resolves names.", questions: ["Q1?", "Q2?", "Q3?"] }) + "\n```"
-      : JSON.stringify({ results: [{ score: 8, feedback: "ok", modelAnswer: "m" }, { score: 4, feedback: "f", modelAnswer: "m" }, { score: 9, feedback: "g", modelAnswer: "m" }], summary: "Nice." }))
+      : JSON.stringify({ results: [{ n: 5, score: 4, feedback: "f", modelAnswer: "m" }, { n: 6, score: 9, feedback: "g", modelAnswer: "m" }], summary: "Nice." }))
   });
   let st = await env.msg({ type: "getState" });
   assert.strictEqual(st.today.type, "design");
@@ -350,17 +350,27 @@ test("system design day: lesson, graded quiz, goal met, stats", async () => {
   view = await env.learn({ type: "generateLesson", id: "how-the-web-works" });
   assert.match(view.body, /DNS/);
   // The quiz is the fixed one from lib/quizzes.js, not whatever the AI suggested.
-  assert.deepStrictEqual(view.questions, [...env.ctx.LESSON_QUIZZES["how-the-web-works"]]);
+  const fixed = JSON.parse(JSON.stringify(env.ctx.LESSON_QUIZZES["how-the-web-works"]));
+  assert.deepStrictEqual(view.questions.map((q) => q.q), fixed.map((q) => q.q));
+  assert.deepStrictEqual(view.questions.map((q) => q.type), ["mc", "mc", "mc", "order", "free", "free"]);
   const lessonAsk = env.nativeCalls.find((c) => c.type === "ask");
   assert.match(lessonAsk.prompt, /fixed quiz/);
-  assert.match(lessonAsk.prompt, /2\. A user says your site is slow/);
+  assert.match(lessonAsk.prompt, /5\. \[Written answer\] A user says your site is slow/);
+  assert.match(lessonAsk.prompt, /```diagram/, "the lesson asks for drawn diagrams, not ASCII");
 
-  view = await env.learn({ type: "gradeLesson", id: "how-the-web-works", answers: ["a", "b", "c"] });
+  // Multiple choice and ordering are checked here; only the written answers go to the AI.
+  const order = fixed[3].items;
+  const answers = [1, [0, 1], 2, order, "b", "c"];
+  view = await env.learn({ type: "gradeLesson", id: "how-the-web-works", answers });
   const grading = env.nativeCalls.filter((c) => c.type === "ask")[1];
   assert.strictEqual(grading.sessionId, "lesson-session", "grading continues the lesson conversation");
-  assert.match(grading.prompt, /My answer: b/);
-  assert.strictEqual(view.grade.score, 0.7);
-  assert.strictEqual(view.grade.results[1].feedback, "f");
+  assert.match(grading.prompt, /5\. \[Written answer\][^\n]*\nMy answer: b/);
+  assert.doesNotMatch(grading.prompt, /DNS lookup for example.com/, "auto-checked questions aren't sent");
+  assert.deepStrictEqual(view.grade.results.map((r) => r.score), [10, 10, 0, 10, 4, 9]);
+  assert.match(view.grade.results[2].modelAnswer, /A\) To save round trips/);
+  assert.strictEqual(view.grade.results[4].feedback, "f");
+  assert.strictEqual(Math.round(view.grade.score * 100), 72);
+  assert.strictEqual(env.store.lessonAttempts["how-the-web-works"].length, 1, "the attempt is saved for review questions");
 
   st = await env.msg({ type: "getState" });
   assert.strictEqual(st.progress.done, true);
@@ -382,7 +392,7 @@ test("system design lesson: Ask Claude chat keeps quiz answers back until gradin
     settings: { dailyGoal: 1, schedule: Array(7).fill("design") },
     native: learnNative((m) => {
       if (m.prompt.includes("Write today's lesson")) return JSON.stringify({ body: "# DNS\nIt resolves names.", questions: ["Q1?", "Q2?", "Q3?"] });
-      if (m.prompt.includes("Here are my answers")) return JSON.stringify({ results: [{ score: 8, feedback: "ok", modelAnswer: "Model one" }, { score: 4, feedback: "f", modelAnswer: "m" }, { score: 9, feedback: "g", modelAnswer: "m" }], summary: "Nice." });
+      if (m.prompt.includes("Here are my answers")) return JSON.stringify({ results: [{ n: 5, score: 8, feedback: "ok", modelAnswer: "Model one" }, { n: 6, score: 4, feedback: "f", modelAnswer: "m" }], summary: "Nice." });
       return "Chat reply";
     })
   });
@@ -403,7 +413,7 @@ test("system design lesson: Ask Claude chat keeps quiz answers back until gradin
   assert.match(call.system, /won't|don't give the answer/);
   assert.match(call.prompt, /^\[QUIZ NOT GRADED YET\]/);
   assert.match(call.prompt, /It resolves names/, "a new chat gets the lesson");
-  assert.match(call.prompt, /1\. What happens, step by step/, "the chat knows the fixed quiz");
+  assert.match(call.prompt, /1\. \[Multiple choice\] What does DNS do/, "the chat knows the fixed quiz");
   assert.notStrictEqual(call.sessionId, "lesson-session", "chat is its own conversation, not the grading one");
   assert.strictEqual(r.chat.length, 2);
   assert.strictEqual(r.chat[0].text, "What is a resolver?");
@@ -415,11 +425,12 @@ test("system design lesson: Ask Claude chat keeps quiz answers back until gradin
   assert.strictEqual(r.chat.length, 4);
 
   // Grading still continues the lesson's own conversation, then the chat learns the grade once.
-  await env.learn({ type: "gradeLesson", id: "how-the-web-works", answers: ["a", "b", "c"] });
-  r = await env.learn({ type: "lessonChat", id: "how-the-web-works", text: "Why did I lose points on 2?" });
+  await env.learn({ type: "gradeLesson", id: "how-the-web-works", answers: [0, [0], 0, null, "a", "b"] });
+  r = await env.learn({ type: "lessonChat", id: "how-the-web-works", text: "Why did I lose points on 6?" });
   call = lastAsk();
   assert.match(call.prompt, /^\[QUIZ GRADED\]/);
   assert.match(call.prompt, /Their answer: b\nScore: 4\/10/);
+  assert.match(call.prompt, /Their answer: A\) Encrypts the connection\nScore: 0\/10[^\n]*Correct answer: B\) Turns the domain name/);
   r = await env.learn({ type: "lessonChat", id: "how-the-web-works", text: "Thanks" });
   call = lastAsk();
   assert.doesNotMatch(call.prompt, /Their answer/);
@@ -427,7 +438,8 @@ test("system design lesson: Ask Claude chat keeps quiz answers back until gradin
 
   const view = await env.msg({ type: "getLearn", kind: "design", id: "how-the-web-works" });
   assert.strictEqual(view.chat.length, 8);
-  assert.strictEqual(view.grade.score, 0.7);
+  // 0 + 5 (one of two "select all") + 10 + 0 + 8 + 4 out of 60
+  assert.strictEqual(view.grade.score, 27 / 60);
 });
 
 test("system design lesson: chat works through the API key route too", async () => {
@@ -489,7 +501,7 @@ test("ChatGPT (Codex) gets exactly the same prompts as Claude Code, with its own
     const env = makeEnv({
       settings: { dailyGoal: 1, schedule: Array(7).fill("design"), aiTool },
       native: learnNative((m) => m.prompt.includes("Write today's lesson") ? "```markdown\n# DNS\nIt resolves names.\n```"
-        : m.prompt.includes("Here are my answers") ? JSON.stringify({ results: [{ score: 5 }, { score: 5 }, { score: 5 }], summary: "ok" }) : "Chat reply")
+        : m.prompt.includes("Here are my answers") ? JSON.stringify({ results: [{ score: 5 }, { score: 5 }], summary: "ok" }) : "Chat reply")
     });
     const st = await env.msg({ type: "getState" });
     assert.strictEqual(st.settings.aiTool, aiTool);
@@ -497,8 +509,9 @@ test("ChatGPT (Codex) gets exactly the same prompts as Claude Code, with its own
     assert.strictEqual(view.body, "# DNS\nIt resolves names.", "a fenced Markdown lesson is unwrapped");
     assert.strictEqual(view.aiName, aiTool === "codex" ? "ChatGPT" : "Claude");
     await env.learn({ type: "lessonChat", id: "caching", text: "What is LRU?" });
-    view = await env.learn({ type: "gradeLesson", id: "caching", answers: ["a", "b", "c"] });
-    assert.strictEqual(view.grade.score, 0.5);
+    // Only the two written answers; the other five are left blank and score 0.
+    view = await env.learn({ type: "gradeLesson", id: "caching", answers: [null, null, null, null, null, "a", "b"] });
+    assert.strictEqual(view.grade.score, 10 / 70);
     const asks = env.nativeCalls.filter((c) => c.type === "ask");
     assert.ok(asks.every((c) => c.provider === aiTool), "every call names the tool");
     const session = await env.msg({ type: "getSession", slug: "two-sum" });
@@ -731,4 +744,99 @@ test("practice with friends: stats go to the dashboard with your name and passwo
   await assert.rejects(env.msg({ type: "shareNow" }), /don't match/);
   st = await env.msg({ type: "getState" });
   assert.match(st.share.error, /don't match/);
+});
+
+test("a failed lesson comes back with new questions built from the old answers", async () => {
+  const aiQuiz = [
+    { type: "mc", q: "Last time you said the cache reads the database itself. In cache-aside, who does?", options: ["The cache", "The application"], answer: 1, why: "That's read-through." },
+    { type: "order", q: "Order a miss", items: ["check cache", "read DB", "fill cache"] },
+    { type: "mc", q: "TTL jitter helps with?", options: ["Stampedes", "Disk"], answer: 0 },
+    { type: "free", q: "Explain write-back again." },
+    { type: "essay", q: "dropped: unknown type" }
+  ];
+  const env = makeEnv({
+    settings: { dailyGoal: 1, schedule: Array(7).fill("design") },
+    native: learnNative((m) => m.prompt.includes("Write a review lesson")
+      ? "## Cache-aside again\nThe app does the work.\n\n```json\n" + JSON.stringify({ quiz: aiQuiz }) + "\n```"
+      : m.prompt.includes("Write today's lesson") ? "# Caching" : JSON.stringify({ results: [{ n: 6, score: 2, feedback: "Missed it", modelAnswer: "m" }, { n: 7, score: 2, feedback: "x", modelAnswer: "m" }], summary: "Review this." }))
+  });
+  // First attempt: the fixed quiz, failed.
+  await env.learn({ type: "generateLesson", id: "caching" });
+  let view = await env.learn({ type: "gradeLesson", id: "caching", answers: [null, null, 0, null, null, "the cache reads the database itself", "dunno"] });
+  assert.ok(view.grade.score < 0.6);
+  const saved = env.store.lessonAttempts.caching[0];
+  assert.strictEqual(saved.answers[5], "the cache reads the database itself");
+  // Two weeks later it comes back as a review.
+  env.store.lessonLog.caching[0].ts -= 15 * 864e5;
+  env.store.lessonAttempts.caching[0].ts -= 15 * 864e5;
+  env.store.learnSessions = {};
+  env.store.daily = null;
+  view = await env.msg({ type: "getLearn", kind: "design" });
+  assert.strictEqual(view.item.id, "caching");
+  assert.strictEqual(view.review, true);
+  assert.strictEqual(view.pastAttempts, 1);
+  view = await env.learn({ type: "generateLesson", id: "caching", review: true });
+  const ask = env.nativeCalls.filter((c) => c.type === "ask").pop();
+  assert.match(ask.prompt, /Their answer: the cache reads the database itself\nScore: 2\/10\. Feedback: Missed it/);
+  assert.strictEqual(view.body, "## Cache-aside again\nThe app does the work.", "the quiz block is split off the reading");
+  assert.strictEqual(view.aiQuiz, true);
+  assert.deepStrictEqual(view.questions.map((q) => q.type), ["mc", "order", "mc", "free"], "bad questions are dropped");
+  view = await env.learn({ type: "gradeLesson", id: "caching", answers: [1, ["check cache", "read DB", "fill cache"], 0, "x"] });
+  assert.deepStrictEqual(view.grade.results.map((r) => r.score), [10, 10, 10, 2], "the reply's n: 6 doesn't fit, so its first result is used for question 4");
+});
+
+test("a review whose AI quiz is unusable falls back to the fixed quiz", async () => {
+  const env = makeEnv({
+    settings: { dailyGoal: 1, schedule: Array(7).fill("design") },
+    native: learnNative(() => "## Just a lesson\nNo quiz here.")
+  });
+  env.store.lessonAttempts = { caching: [{ ts: 1, score: 0.2, questions: [{ type: "free", q: "Q" }], answers: ["a"], results: [{ score: 2 }] }] };
+  const view = await env.learn({ type: "generateLesson", id: "caching", review: true });
+  assert.strictEqual(view.aiQuiz, false);
+  assert.strictEqual(view.questions.length, JSON.parse(JSON.stringify(env.ctx.LESSON_QUIZZES.caching)).length);
+});
+
+test("mixed review day: design a system together, then grade the parts and the drawing", async () => {
+  const day = 864e5;
+  const walk = {
+    system: "a URL shortener", intro: "Short links, fast redirects.",
+    diagram: { nodes: [{ id: "c", label: "Browser" }, { id: "lb", label: "Load balancer" }, { id: "app", label: "Redirect service" }, { id: "r", label: "Redis" }], edges: [["c", "lb"], ["lb", "app"], ["app", "r"]] },
+    parts: [
+      { node: "lb", title: "Load balancer", lesson: "apis", body: "Round robin.", quiz: [{ type: "mc", q: "Sticky?", options: ["Yes", "No"], answer: 1 }] },
+      { node: "r", title: "Redis", lesson: "how-the-web-works", body: "Cache.", quiz: [{ type: "order", q: "Order", items: ["a", "b", "c"] }, { type: "free", q: "Viral link?" }] },
+      { node: "ghost", title: "Not in the diagram", body: "x", quiz: [{ type: "mc", q: "x", options: ["a", "b"], answer: 0 }] }
+    ],
+    final: { q: "Handle 50x reads." }
+  };
+  const env = makeEnv({
+    settings: { dailyGoal: 1, schedule: Array(7).fill("design") },
+    native: learnNative((m) => m.prompt.includes("design a system together") ? "Here you go:\n" + JSON.stringify(walk)
+      : JSON.stringify({ results: [{ n: 3, score: 6, feedback: "ok", modelAnswer: "m" }, { n: 4, score: 8, feedback: "Good use of a CDN", modelAnswer: "m" }], summary: "Nice design." }))
+  });
+  const now = Date.now();
+  env.store.lessonLog = {
+    "how-the-web-works": [{ ts: now - 9 * day, score: 0.9 }], apis: [{ ts: now - 7 * day, score: 0.5 }], estimation: [{ ts: now - 5 * day, score: 0.7 }]
+  };
+  const st = await env.msg({ type: "getState" });
+  assert.strictEqual(st.today.id, "mixed");
+  assert.deepStrictEqual(env.store.daily.mixed, ["apis", "estimation", "how-the-web-works"]);
+  let view = await env.msg({ type: "getLearn", kind: "design" });
+  assert.strictEqual(view.item.title, "Mixed review");
+  assert.deepStrictEqual(view.covers, ["APIs: REST, RPC and gRPC", "Back-of-the-envelope estimation", "How a request travels the web"]);
+  view = await env.learn({ type: "generateLesson", id: "mixed", review: true });
+  assert.strictEqual(view.walkthrough.system, "a URL shortener");
+  assert.deepStrictEqual(view.walkthrough.parts.map((p) => [p.node, p.questions]), [["lb", [0]], ["r", [1, 2]]], "parts not in the diagram are dropped");
+  assert.strictEqual(view.walkthrough.finalIndex, 3);
+  assert.deepStrictEqual(view.questions.map((q) => q.type), ["mc", "order", "free", "draw"]);
+  const board = { nodes: [{ id: "n1", label: "CDN", kind: "cdn" }, { id: "n2", label: "Redis", kind: "cache" }], edges: [["n1", "n2", ""]] };
+  const pic = "data:image/png;base64,iVBORw0KGgo=";
+  view = await env.learn({ type: "gradeLesson", id: "mixed", answers: [1, ["a", "b", "c"], "lock it", { board, text: "CDN in front", image: pic }] });
+  const grading = env.nativeCalls.filter((c) => c.type === "ask").pop();
+  assert.match(grading.prompt, /4\. \[Diagram\] Handle 50x reads\.\nMy answer: Diagram drawn on the board:\nBoxes: CDN; Redis \(cache\)/);
+  assert.match(grading.prompt, /attached as picture 1/);
+  assert.deepStrictEqual(grading.images, [pic], "the picture goes to the bridge");
+  assert.deepStrictEqual(view.grade.results.map((r) => r.score), [10, 10, 6, 8]);
+  assert.strictEqual(env.store.lessonLog.mixed[0].lessons.length, 3);
+  assert.strictEqual(env.store.lessonAttempts.mixed[0].answers[3].image, true, "the picture itself isn't kept in history");
+  assert.strictEqual((await env.msg({ type: "getState" })).progress.done, true, "a mixed review counts as the day's task");
 });

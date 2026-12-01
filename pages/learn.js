@@ -1,4 +1,4 @@
-/* global send, el, Markdown, LearnStep */
+/* global send, el, Markdown, LearnStep, Quiz, QuizUI, Diagram */
 // Daily system design lesson + quiz, or a behavioral / communication question.
 // The AI (Claude or ChatGPT) writes the lesson and grades answers through the background page.
 
@@ -25,7 +25,7 @@ function header(st) {
   const done = st.progress && st.progress.done;
   return el("div", { style: "margin-top:16px" },
     el("div", { class: "muted small" }, kind + (meta.length ? " · " + meta.join(" · ") : "")),
-    el("h1", { style: "margin-top:4px" }, st.type === "design" ? st.item.title : st.item.question),
+    el("h1", { style: "margin-top:4px" }, st.type === "design" ? (st.walkthrough ? `Mixed review: ${st.walkthrough.system}` : st.item.title) : st.item.question),
     st.isToday && done ? el("div", { class: "done small" }, "Today's goal is done. Blocked sites are unlocked.") : null);
 }
 
@@ -46,63 +46,189 @@ function needsClaude(st) {
 
 function renderDesign(st) {
   const root = [header(st), historyLine(st), needsClaude(st)];
+  const mixed = st.item.id === "mixed";
   if (!st.body) {
-    root.push(el("div", { class: "card" },
-      el("p", {}, `Today's lesson is about ${st.item.points}.`),
-      el("p", { class: "muted small" }, `${aiName(st)} writes it fresh for you. It takes up to a minute.`),
-      el("button", { disabled: !!busy || !!needsClaude(st), onclick: () => run("generateLesson", { id: st.item.id, review: st.review }, "Writing your lesson…") }, "Start lesson")));
+    const intro = mixed
+      ? [el("p", {}, "Mixed review: today we design a real system together, built from lessons you've done before" + (st.covers && st.covers.length ? `: ${st.covers.join(", ")}.` : ".")),
+        el("p", {}, "You'll see the whole architecture first, then click into each part for a refresher and a couple of questions built from your old answers. At the end you extend the design yourself on a drawing board.")]
+      : [el("p", {}, `Today's lesson is about ${st.item.points}.`),
+        st.review && st.pastAttempts ? el("p", {}, "This is a review, so the questions are new ones built from your answers last time.") : null];
+    root.push(el("div", { class: "card" }, ...intro,
+      el("p", { class: "muted small" }, `${aiName(st)} writes it fresh for you. It takes up to ${mixed || (st.review && st.pastAttempts) ? "two minutes" : "a minute"}.`),
+      el("button", { disabled: !!busy || !!needsClaude(st), onclick: () => run("generateLesson", { id: st.item.id, review: st.review }, mixed ? "Designing today's system…" : "Writing your lesson…") }, mixed ? "Start the walkthrough" : "Start lesson")));
     return root;
   }
+  if (st.walkthrough) return root.concat(renderWalkthrough(st));
   const words = st.body.split(/\s+/).length;
   root.push(el("div", { class: "card" },
     el("div", { class: "muted small", style: "margin-bottom:6px" }, `Reading · about ${Math.max(1, Math.round(words / 200))} min`),
     md(st.body)));
   // The quiz stays hidden until the reading is done.
-  const started = st.grade || (st.answers && st.answers.length) || quizOpened() || st.questions.some((_, i) => draft(i));
+  const started = st.grade || (st.answers && st.answers.length) || quizOpened();
   if (!started) {
     root.push(el("div", { class: "card" },
       el("h2", {}, "Quiz"),
-      el("p", { class: "muted small" }, `${st.questions.length} short questions about what you just read. Take your time with the reading first.`),
+      el("p", { class: "muted small" }, `${st.questions.length} questions about what you just read: multiple choice, drag and drop, and a written answer or two. Take your time with the reading first.`),
       el("button", { onclick: () => { openQuiz(); render(); } }, "I've finished reading. Start the quiz")));
     return root;
   }
-  const quiz = el("div", { class: "card" }, el("h2", {}, "Quiz"),
-    el("p", { class: "muted small" }, `Answer in your own words, a few sentences each, the way you'd say it in an interview. ${aiName(st)} grades it.`));
-  const boxes = [];
-  st.questions.forEach((q, i) => {
-    const box = el("textarea", { rows: "4", placeholder: "Your answer" });
-    box.value = (st.answers && st.answers[i]) || draft(i);
-    box.addEventListener("input", () => saveDraft(i, box.value));
-    if (st.grade) box.disabled = true;
-    boxes.push(box);
-    const block = el("div", { class: "q" }, el("div", { class: "prompt" }, `${i + 1}. ${q}`), box,
-      el("button", { class: "ask-link", onclick: () => askAbout(i) }, st.grade ? `Ask ${aiName(st)} about this question` : `Stuck? Ask ${aiName(st)} about the idea behind it`));
-    const r = st.grade && st.grade.results && st.grade.results[i];
-    if (r) {
-      block.append(el("div", { class: "result" },
-        el("div", { class: "score" }, `${r.score}/10`),
-        el("div", {}, r.feedback || ""),
-        r.modelAnswer ? el("div", { class: "muted small", style: "margin-top:4px" }, el("strong", {}, "Model answer: "), r.modelAnswer) : null));
-    }
-    quiz.append(block);
-  });
+  root.push(renderQuiz(st));
+  return root;
+}
+
+// ---------- the interactive quiz ----------
+
+let quizAnswers = null;   // answers being edited, one per question
+let quizFor = null;       // which lesson session they belong to
+
+function quizState(st) {
+  const key = `${st.item.id}:${st.sessionId || ""}`;
+  if (quizFor !== key) {
+    quizFor = key;
+    quizAnswers = st.answers ? st.answers.slice() : loadQuizDraft();
+    walkPart = 0;
+  }
+  return quizAnswers;
+}
+
+// Draws question i, and redraws just that question when its answer changes.
+// `after(i)` runs after each change (e.g. to update the walkthrough's checkmarks).
+function questionBlock(st, i, after) {
+  const answers = quizState(st);
+  let block;
+  const draw = () => {
+    const b = QuizUI.render(st.questions[i], {
+      index: i, value: answers[i], seed: `${quizFor}:${i}`, locked: !!st.grade,
+      result: st.grade && st.grade.results ? st.grade.results[i] : null,
+      onChange: (v, { quiet } = {}) => {
+        answers[i] = v;
+        saveQuizDraft(answers);
+        if (after) after(i);
+        if (quiet) return; // typing: keep focus, don't redraw
+        const next = draw();
+        block.replaceWith(next);
+        block = next;
+      }
+    });
+    b.querySelector(".prompt").after(el("button", { class: "ask-link", onclick: () => askAbout(i) },
+      st.grade ? `Ask ${aiName(st)} about this question` : `Stuck? Ask ${aiName(st)} about the idea behind it`));
+    return b;
+  };
+  block = draw();
+  return block;
+}
+
+function aiCount(st) { return st.questions.filter((q) => Quiz.isAiGraded(q)).length; }
+
+function renderQuiz(st) {
+  const qs = st.questions;
+  const ai = aiCount(st);
+  const kinds = ai ? `${qs.length - ai} are checked right away and ${ai} ${ai === 1 ? "is" : "are"} graded by ${aiName(st)}.` : "All of them are checked right away.";
+  const quiz = el("div", { class: "card quiz" }, el("h2", {}, "Quiz"),
+    el("p", { class: "muted small" }, `${qs.length} questions. ${kinds} Drag-and-drop questions also work by clicking a chip and then where it goes.`));
+  qs.forEach((q, i) => quiz.append(questionBlock(st, i)));
+  quiz.append(submitOrResult(st));
+  return quiz;
+}
+
+function submitOrResult(st) {
+  const qs = st.questions;
+  const answers = quizState(st);
+  const mixed = st.item.id === "mixed";
   if (st.grade) {
-    quiz.append(el("div", { class: "card", style: "background:var(--bg)" },
+    return el("div", { class: "card", style: "background:var(--bg)" },
       el("div", { class: "progress", style: "font-size:22px" }, scoreText(st.grade.score)),
       el("p", {}, st.grade.summary || ""),
-      st.grade.score < 0.6 ? el("p", { class: "muted small" }, "Next time you get a new lesson. This one comes back for review in two weeks.") : null,
+      st.grade.score < 0.6 && !mixed ? el("p", { class: "muted small" }, "Next time you get a new lesson. This one comes back in two weeks with new questions built from today's answers.") : null,
       el("div", { class: "row" },
-        el("button", { class: "secondary", onclick: () => load({ next: true }) }, "Another lesson (optional)"))));
-  } else {
-    quiz.append(el("div", { class: "row", style: "margin-top:14px" },
-      el("button", { disabled: !!busy, onclick: () => {
-        const answers = boxes.map((b) => b.value);
-        if (answers.every((a) => !a.trim())) { error = "Answer at least one question first."; render(); return; }
-        run("gradeLesson", { id: st.item.id, answers }, "Grading your answers…");
-      } }, "Submit for grading")));
+        el("button", { class: "secondary", onclick: () => load({ next: true }) }, "Another lesson (optional)")));
   }
-  root.push(quiz);
-  return root;
+  const ai = aiCount(st);
+  return el("div", { class: "row", style: "margin-top:14px" },
+    el("button", { disabled: !!busy, onclick: () => {
+      const missing = qs.filter((q, i) => !Quiz.answered(q, answers[i])).length;
+      if (missing === qs.length) { error = "Answer at least one question first."; render(); return; }
+      if (missing && !confirmMissing(missing)) return;
+      run("gradeLesson", { id: st.item.id, answers: answers.slice() }, ai ? `Checking your answers. ${aiName(st)} is grading the written ones…` : "Checking your answers…");
+    } }, "Submit"));
+}
+
+// ---------- mixed review: design a system together ----------
+
+let walkPart = 0; // which part of the architecture is open
+
+function renderWalkthrough(st) {
+  const w = st.walkthrough;
+  const answers = quizState(st);
+  const partDone = (p) => p.questions.length && p.questions.every((i) => Quiz.answered(st.questions[i], answers[i]));
+  const nodeToPart = new Map(w.parts.map((p, k) => [p.node, k]));
+  const diagramBox = el("div", { class: "walk-diagram" });
+  const steps = el("div", { class: "walk-steps" });
+  const panel = el("div", { class: "card walk-part" });
+
+  const drawMap = () => {
+    const done = new Set(w.parts.filter(partDone).map((p) => p.node));
+    diagramBox.replaceChildren(Diagram.render(w.diagram, {
+      selected: w.parts[walkPart] && w.parts[walkPart].node, done, highlight: new Set(nodeToPart.keys()),
+      onSelect: (node) => { if (nodeToPart.has(node)) open(nodeToPart.get(node)); }
+    }));
+    steps.replaceChildren(...w.parts.map((p, k) => el("button", {
+      class: "walk-step" + (k === walkPart ? " on" : "") + (partDone(p) ? " done" : ""), type: "button", onclick: () => open(k)
+    }, el("span", { class: "n" }, partDone(p) ? "✓" : String(k + 1)), p.title)));
+  };
+  const drawPanel = () => {
+    const p = w.parts[walkPart];
+    panel.replaceChildren(
+      el("div", { class: "muted small" }, `Part ${walkPart + 1} of ${w.parts.length}`),
+      el("h2", {}, p.title), md(p.body),
+      ...p.questions.map((i) => questionBlock(st, i, drawMap)),
+      el("div", { class: "row", style: "margin-top:12px" },
+        walkPart > 0 ? el("button", { class: "secondary", onclick: () => open(walkPart - 1) }, "← Previous part") : null,
+        el("div", { class: "spacer" }),
+        walkPart < w.parts.length - 1
+          ? el("button", { onclick: () => open(walkPart + 1) }, "Next part →")
+          : el("button", { onclick: () => document.getElementById("walk-final") && document.getElementById("walk-final").scrollIntoView({ behavior: "smooth" }) }, "On to your design ↓")));
+  };
+  const open = (k) => {
+    walkPart = k;
+    drawMap();
+    drawPanel();
+    panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  drawMap();
+  drawPanel();
+
+  const out = [
+    el("div", { class: "card" },
+      el("div", { class: "muted small" }, "Design it together"),
+      el("h2", {}, `Designing ${w.system}`),
+      md(w.intro),
+      diagramBox,
+      el("p", { class: "muted small" }, "Click a highlighted box to learn about that part. Each part has a question or two."),
+      steps),
+    panel
+  ];
+  if (w.finalIndex !== null && w.finalIndex !== undefined) {
+    out.push(el("div", { class: "card", id: "walk-final" },
+      el("div", { class: "muted small" }, "Your turn"),
+      el("h2", {}, "Extend the design"),
+      el("p", { class: "muted small" }, "Draw it on the board: add boxes, connect them with arrows, and explain your choices in the notes."),
+      questionBlock(st, w.finalIndex)));
+  }
+  out.push(el("div", { class: "card" }, el("h2", {}, st.grade ? "Result" : "Done?"),
+    st.grade ? null : el("p", { class: "muted small" }, `${st.questions.length} questions across ${w.parts.length} parts and your design. Multiple choice and drag-and-drop are checked right away; ${aiName(st)} grades the written answers and your design.`),
+    submitOrResult(st)));
+  return out;
+}
+
+// A second click on Submit within a few seconds sends with unanswered questions.
+let missingWarnedAt = 0;
+function confirmMissing(n) {
+  if (Date.now() - missingWarnedAt < 8000) return true;
+  missingWarnedAt = Date.now();
+  error = `${n} question${n === 1 ? " is" : "s are"} still unanswered. Click Submit again to send anyway.`;
+  render();
+  return false;
 }
 
 function renderBehavioral(st) {
@@ -143,7 +269,15 @@ function saveDraft(i, v) { try { localStorage.setItem(draftKey(i), v); } catch {
 function quizKey() { return `quiz:${current && current.item.id}:${new Date().toDateString()}`; }
 function quizOpened() { try { return localStorage.getItem(quizKey()) === "1"; } catch { return false; } }
 function openQuiz() { try { localStorage.setItem(quizKey(), "1"); } catch { /* ignore */ } }
-function clearDrafts() { try { for (let i = 0; i < 5; i++) localStorage.removeItem(draftKey(i)); } catch { /* ignore */ } }
+function clearDrafts() { try { for (let i = 0; i < 5; i++) localStorage.removeItem(draftKey(i)); localStorage.removeItem(quizDraftKey()); } catch { /* ignore */ } }
+function quizDraftKey() { return `quizdraft:${quizFor}`; }
+function loadQuizDraft() { try { const a = JSON.parse(localStorage.getItem(quizDraftKey()) || "[]"); return Array.isArray(a) ? a : []; } catch { return []; } }
+function saveQuizDraft(a) {
+  try { localStorage.setItem(quizDraftKey(), JSON.stringify(a)); }
+  catch { // a big picture can fill the page's storage; keep everything else
+    try { localStorage.setItem(quizDraftKey(), JSON.stringify(a.map((x) => (x && x.image ? { ...x, image: null } : x)))); } catch { /* ignore */ }
+  }
+}
 
 // ---------- Ask Claude chat (system design lessons) ----------
 // A panel beside the lesson for questions about it. Until the quiz is graded,

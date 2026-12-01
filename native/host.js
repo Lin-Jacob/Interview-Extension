@@ -34,8 +34,12 @@ function loadConfig() {
 
 // Builds the argv for one turn. Tools are off so Claude only talks; the fixed
 // working directory keeps project files and CLAUDE.md out of the conversation.
-function buildArgs({ system, sessionId, model }) {
-  const args = ["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config"];
+function buildArgs({ system, sessionId, model, images }) {
+  // With pictures, the prompt goes in as a stream-json user message so it can
+  // carry image blocks; the reply then comes back as stream-json events.
+  const args = images && images.length
+    ? ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config"]
+    : ["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config"];
   if (system) args.push("--system-prompt", system);
   if (sessionId) args.push("--resume", sessionId);
   if (model) args.push("--model", model);
@@ -55,14 +59,47 @@ function childEnv(env = process.env, config = {}) {
   return out;
 }
 
+// Pictures for diagram answers arrive as data: URLs. Returns [{ mediaType, data }]
+// for the ones that are really images, at most 4.
+function parseImages(images) {
+  const out = [];
+  for (const url of Array.isArray(images) ? images : []) {
+    const m = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(String(url));
+    if (m) out.push({ mediaType: m[1].toLowerCase(), data: m[2] });
+    if (out.length === 4) break;
+  }
+  return out;
+}
+
+// The stdin for `claude -p --input-format stream-json`: one user message with
+// the pictures, then the prompt text.
+function streamJsonInput(prompt, images) {
+  const content = images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.mediaType, data: im.data } }));
+  content.push({ type: "text", text: prompt || "" });
+  return JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n";
+}
+
+// Saves pictures as files for `codex exec -i`. Returns the paths.
+function writeImageFiles(images, dir = os.tmpdir()) {
+  return images.map((im, i) => {
+    const ext = im.mediaType.split("/")[1].replace("jpeg", "jpg");
+    const file = path.join(dir, `lcdl-diagram-${process.pid}-${Date.now()}-${i}.${ext}`);
+    fs.writeFileSync(file, Buffer.from(im.data, "base64"));
+    return file;
+  });
+}
+
 function parseResult(stdout) {
   const text = stdout.trim();
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    const last = text.split("\n").filter(Boolean).pop() || "";
-    data = JSON.parse(last);
+    // stream-json (used with pictures): one event per line; the answer is the "result" event.
+    const lines = text.split("\n").filter(Boolean);
+    const events = [];
+    for (const l of lines) { try { events.push(JSON.parse(l)); } catch { /* not JSON */ } }
+    data = events.filter((d) => d && d.type === "result").pop() || JSON.parse(lines.pop() || "");
   }
   if (Array.isArray(data)) data = data.filter((d) => d && d.type === "result").pop();
   if (!data) throw new Error("Claude Code returned no result.");
@@ -123,9 +160,10 @@ function codexPrompt({ system, prompt }) {
 
 // argv for `codex exec`. Read-only sandbox and an empty working folder, like
 // Claude Code's tools-off mode; -o writes the final answer to a file.
-function buildCodexArgs({ sessionId, model, outFile }) {
+function buildCodexArgs({ sessionId, model, outFile, imageFiles = [] }) {
   const common = ["--json", "--skip-git-repo-check", "-o", outFile];
   if (model) common.push("-m", model);
+  for (const f of imageFiles) common.push("-i", f);
   if (sessionId) return ["exec", "-s", "read-only", "resume", ...common, sessionId, "-"];
   return ["exec", "-s", "read-only", ...common, "-"];
 }
@@ -156,13 +194,17 @@ async function askCodex(msg, { command, args: baseArgs = [] }, env) {
   }
   const outFile = path.join(os.tmpdir(), `lcdl-codex-${process.pid}-${Date.now()}.txt`);
   const input = sessionId ? msg.prompt || "" : codexPrompt(msg);
+  const imageFiles = writeImageFiles(parseImages(msg.images));
+  const cleanup = () => { for (const f of imageFiles) fs.rmSync(f, { force: true }); };
   let r;
   try {
-    r = await run(command, baseArgs.concat(buildCodexArgs({ sessionId, model: msg.model, outFile })), { input, cwd: WORK_DIR, env, name: "Codex" });
+    r = await run(command, baseArgs.concat(buildCodexArgs({ sessionId, model: msg.model, outFile, imageFiles })), { input, cwd: WORK_DIR, env, name: "Codex" });
   } catch (e) {
     fs.rmSync(outFile, { force: true });
+    cleanup();
     throw e;
   }
+  cleanup();
   let last = "";
   try { last = fs.readFileSync(outFile, "utf8"); } catch { /* fall back to the events */ }
   fs.rmSync(outFile, { force: true });
@@ -216,7 +258,9 @@ async function handle(msg, config = loadConfig()) {
     return { version: r.stdout.trim() };
   }
   if (msg.type === "ask") {
-    const r = await run(command, baseArgs.concat(buildArgs(msg)), { input: msg.prompt || "", cwd: WORK_DIR, env });
+    const images = parseImages(msg.images);
+    const input = images.length ? streamJsonInput(msg.prompt, images) : msg.prompt || "";
+    const r = await run(command, baseArgs.concat(buildArgs({ ...msg, images })), { input, cwd: WORK_DIR, env });
     let data;
     try {
       data = parseResult(r.stdout);
@@ -294,4 +338,4 @@ async function main() {
 }
 
 if (require.main === module) main();
-module.exports = { buildArgs, buildCodexArgs, codexPrompt, parseCodexEvents, childEnv, parseResult, handle, watchGames, GUARD_TASK };
+module.exports = { buildArgs, buildCodexArgs, parseImages, streamJsonInput, writeImageFiles, codexPrompt, parseCodexEvents, childEnv, parseResult, handle, watchGames, GUARD_TASK };

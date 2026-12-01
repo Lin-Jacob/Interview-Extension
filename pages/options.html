@@ -30,6 +30,16 @@
         <select id="dayStartHour"></select>
       </label>
       <p class="small muted" style="margin:4px 0 0 0">Today's task, the goal, blocking and streaks all roll over at this time. Before it, it still counts as the day before.</p>
+      <label class="field">Mixed review on system design days
+        <span class="hint">Instead of a new lesson, design a real system together using 2-3 lessons you've done before, with questions built from your old answers.</span>
+        <select id="mixedReviewEvery">
+          <option value="3">Every 3rd design day</option>
+          <option value="4">Every 4th design day</option>
+          <option value="5">Every 5th design day</option>
+          <option value="6">Every 6th design day</option>
+          <option value="0">Never</option>
+        </select>
+      </label>
       <label class="field">LeetCode problems on LeetCode days
         <input type="number" id="dailyGoal" min="1" max="10">
       </label>
