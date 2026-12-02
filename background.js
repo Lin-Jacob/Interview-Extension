@@ -30,7 +30,7 @@ const STORAGE_DEFAULTS = {
   migrations: {}
 };
 
-const PROGRESS_KEYS = ["settings", "acList", "localAccepts", "revealed", "lessonLog", "behavioralLog"];
+const PROGRESS_KEYS = ["settings", "daily", "acList", "localAccepts", "revealed", "lessonLog", "behavioralLog"];
 
 async function load(keys = Object.keys(STORAGE_DEFAULTS)) {
   const defaults = {};
@@ -49,11 +49,12 @@ function save(patch) {
 
 // ---------- progress ----------
 
-// Today's task type comes from the weekday schedule. LeetCode days need
+// Today's task type comes from the task already chosen for today (so a schedule
+// change applies from tomorrow), else the weekday schedule. LeetCode days need
 // `dailyGoal` accepted problems; design and behavioral days need one graded quiz
 // or answer.
 function progressFrom(s) {
-  const type = Core.taskTypeFor(Date.now(), s.settings.schedule);
+  const type = todayType(s);
   const solved = Core.solvedTodaySlugs({
     acList: s.acList,
     localAccepts: s.localAccepts,
@@ -257,27 +258,35 @@ async function sqlDayPicks(s) {
   return sql.concat(lc);
 }
 
-// Today's design lesson was picked as a review under older rules (e.g. a
-// failed lesson coming back after a week) and isn't due under the current ones.
-// If nothing has been graded today, give today's new pick instead.
-function stalePickedReview(s, type) {
-  if (type !== "design" || !s.daily.review) return false;
-  const start = Core.startOfDay();
-  if (Object.values(s.lessonLog || {}).flat().some((e) => e.ts >= start)) return false;
-  return Core.nextLesson(s.lessonLog, Date.now(), { mixedEvery: s.settings.mixedReviewEvery }).item.id !== s.daily.itemId;
+function todayType(s) {
+  return s.daily && s.daily.date === Core.dateKey() && s.daily.type ? s.daily.type : Core.taskTypeFor(Date.now(), s.settings.schedule);
 }
 
+// Once today's task is chosen it stays for the whole day: extension updates,
+// migrations and settings changes (schedule, warm-up, pick rules) only shape
+// tomorrow's. The only changes are ones that add to the day, never replace it:
+// a pre-1.15 SQL day gets its LeetCode problem, and a raised daily goal adds
+// problems next to the ones already picked. Swaps are the user's own choice.
 async function ensureDaily() {
   const s = await load();
-  const type = Core.taskTypeFor(Date.now(), s.settings.schedule);
-  if (s.daily && s.daily.date === Core.dateKey() && s.daily.type === type && !stalePickedReview(s, type)) {
-    // SQL days from before 1.15 had no LeetCode problem: add one.
-    if (type !== "sql" || s.daily.picks.some((p) => !Core.isSqlProblem(p.slug))) return s.daily;
-    const sqlKeep = s.daily.picks.filter((p) => Core.isSqlProblem(p.slug));
-    const daily = { ...s.daily, picks: sqlKeep.concat(await generatePicks(s, { count: 1, avoid: sqlKeep.map((p) => p.slug) })) };
-    await save({ daily });
-    return daily;
+  if (s.daily && s.daily.date === Core.dateKey() && s.daily.type) {
+    const picks = s.daily.picks || [];
+    if (s.daily.type === "sql" && !picks.some((p) => !Core.isSqlProblem(p.slug))) {
+      const sqlKeep = picks.filter((p) => Core.isSqlProblem(p.slug));
+      const daily = { ...s.daily, picks: sqlKeep.concat(await generatePicks(s, { count: 1, avoid: sqlKeep.map((p) => p.slug) })) };
+      await save({ daily });
+      return daily;
+    }
+    const goal = Math.max(1, Number(s.settings.dailyGoal) || 1);
+    // Tried once per goal, so a short pool doesn't re-query LeetCode on every load.
+    if (s.daily.type === "leetcode" && picks.length < goal && (s.daily.filledTo || 0) < goal) {
+      const daily = { ...s.daily, filledTo: goal, picks: await generatePicks(s, { keep: picks, avoid: picks.map((p) => p.slug) }) };
+      await save({ daily });
+      return daily;
+    }
+    return s.daily;
   }
+  const type = Core.taskTypeFor(Date.now(), s.settings.schedule);
   let daily;
   if (type === "leetcode") {
     daily = { date: Core.dateKey(), type, picks: await generatePicks(s) };
@@ -1123,19 +1132,17 @@ async function saveSettings(patch) {
   settings.mixedReviewEvery = [0, 3, 4, 5, 6].includes(Number(settings.mixedReviewEvery)) ? Number(settings.mixedReviewEvery) : Core.DEFAULT_SETTINGS.mixedReviewEvery;
   if (!Array.isArray(settings.schedule) || settings.schedule.length !== 7) settings.schedule = Core.DEFAULT_SETTINGS.schedule;
   settings.schedule = settings.schedule.map((t) => (Core.TASK_TYPES.includes(t) ? t : "leetcode"));
-  const scheduleChanged = JSON.stringify(settings.schedule) !== JSON.stringify(s.settings.schedule);
   settings.shareName = Share.normalizeName(settings.shareName);
   settings.shareUrl = Share.normalizeUrl(settings.shareUrl);
   settings.hintsBeforeSolution = Math.min(10, Math.max(1, Number(settings.hintsBeforeSolution) || 5));
   const usernameChanged = patch.username !== undefined && patch.username !== s.settings.username;
   const rampChanged = patch.rampUp !== undefined && !!patch.rampUp !== !!s.settings.rampUp;
-  const goalChanged = settings.dailyGoal !== s.settings.dailyGoal || settings.dayStartHour !== s.settings.dayStartHour;
   await save({ settings });
   // New dashboard login details: send right away on the next state change.
   if (["shareName", "shareUrl", "sharePassword"].some((k) => patch[k] !== undefined && patch[k] !== s.settings[k])) await save({ share: STORAGE_DEFAULTS.share });
-  // Turning the warm-up on restarts it from day 1; either way, re-pick today's problems.
+  // Turning the warm-up on restarts it from day 1. Today's task stays as picked;
+  // schedule and warm-up changes apply from tomorrow (a raised goal adds problems).
   if (rampChanged && settings.rampUp) await save({ rampStartedAt: Date.now() });
-  if (rampChanged || goalChanged || scheduleChanged) await save({ daily: null });
   if (usernameChanged) await sync({ forceProfile: true });
   else await afterStateChange();
 }
@@ -1205,9 +1212,10 @@ browser.runtime.onInstalled.addListener(async ({ reason }) => {
       const rampOn = !again.settings || again.settings.rampUp !== false;
       await save({ migrations: { ...again.migrations, slowRamp: true }, ...(rampOn ? { rampStartedAt: Date.now() } : {}) });
     }
-    // Re-pick today's problems so changes to how picks are made apply right away.
+    // Today's picks are kept as they are (see ensureDaily): changes to how
+    // picks are made apply from tomorrow, so an update never swaps the problems.
     const { rampStartedAt } = await browser.storage.local.get({ rampStartedAt: 0 });
-    await save({ daily: null, ...(rampStartedAt ? {} : { rampStartedAt: Date.now() }) });
+    if (!rampStartedAt) await save({ rampStartedAt: Date.now() });
   }
   if (reason === "install") {
     await save({ assessment: { startedAt: Date.now(), completedAt: null } });
