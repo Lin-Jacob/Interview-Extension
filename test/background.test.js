@@ -311,20 +311,18 @@ function learnNative(replies) {
   };
 }
 
-test("system design day: a lesson failed a week ago is swapped for a new one", async () => {
+test("system design day: a lesson picked under older review rules stays today, new rules apply tomorrow", async () => {
   const env = makeEnv({ settings: { dailyGoal: 2, schedule: Array(7).fill("design") } });
   const weekAgo = Date.now() - 7 * 864e5;
   // Today's task was already picked under the old one-week review rule.
   env.store.lessonLog = { "how-the-web-works": [{ ts: weekAgo, score: 0.3 }] };
   env.store.daily = { date: env.ctx.Core.dateKey(), type: "design", itemId: "how-the-web-works", review: true, picks: [] };
+  assert.strictEqual((await env.msg({ type: "getState" })).today.id, "how-the-web-works");
+  // Next day: a lesson failed a week ago isn't due yet, so a new one comes up.
+  env.store.daily = { ...env.store.daily, date: "2000-01-01" };
   const st = await env.msg({ type: "getState" });
   assert.notStrictEqual(st.today.id, "how-the-web-works");
   assert.strictEqual(env.store.daily.review, false);
-
-  // Once something is graded today, today's pick stays put.
-  env.store.daily = { date: env.ctx.Core.dateKey(), type: "design", itemId: "how-the-web-works", review: true, picks: [] };
-  env.store.lessonLog["how-the-web-works"].push({ ts: Date.now(), score: 0.5 });
-  assert.strictEqual((await env.msg({ type: "getState" })).today.id, "how-the-web-works");
 });
 
 test("system design day: lesson, graded quiz, goal met, stats", async () => {
@@ -584,8 +582,48 @@ test("schedule settings are validated", async () => {
   let st = await env.msg({ type: "saveSettings", settings: { schedule: ["leetcode"] } });
   assert.deepStrictEqual(st.settings.schedule, ["leetcode", "leetcode", "design", "leetcode", "design", "sql", "behavioral"]);
   st = await env.msg({ type: "saveSettings", settings: { schedule: Array(7).fill("behavioral") } });
+  assert.strictEqual(st.today.type, "leetcode", "today's task stays; the new schedule starts tomorrow");
+  assert.strictEqual(st.progress.type, "leetcode");
+  env.store.daily = { ...env.store.daily, date: "2000-01-01" };
+  st = await env.msg({ type: "getState" });
   assert.strictEqual(st.today.type, "behavioral");
   assert.ok(!st.picks || st.picks.length === 0);
+});
+
+test("today's LeetCode picks survive an extension update and settings changes", async () => {
+  const env = makeEnv();
+  let st = await env.msg({ type: "getState" });
+  const slugs = st.picks.map((p) => p.slug);
+  assert.strictEqual(slugs.length, 2);
+  await env.msg({ type: "accepted", slug: slugs[0] });
+
+  // Updating (all migrations already done, and again with the 1.17 ramp restart pending).
+  await env.listeners.installed({ reason: "update" });
+  st = await env.msg({ type: "getState" });
+  assert.deepStrictEqual(st.picks.map((p) => p.slug), slugs);
+  env.store.migrations = { oneADay: true, sqlDay: true };
+  env.store.settings.dailyGoal = 2;
+  await env.listeners.installed({ reason: "update" });
+  st = await env.msg({ type: "getState" });
+  assert.deepStrictEqual(st.picks.map((p) => p.slug), slugs);
+  assert.deepStrictEqual(st.picks.map((p) => p.solvedToday), [true, false], "the solved one still shows solved");
+
+  // Warm-up off/on and lowering the goal keep the same problems.
+  await env.msg({ type: "saveSettings", settings: { rampUp: false } });
+  await env.msg({ type: "saveSettings", settings: { rampUp: true } });
+  st = await env.msg({ type: "saveSettings", settings: { dailyGoal: 1 } });
+  assert.deepStrictEqual(st.picks.map((p) => p.slug), slugs);
+
+  // Raising the goal adds problems next to today's, never replacing them.
+  st = await env.msg({ type: "saveSettings", settings: { dailyGoal: 3 } });
+  assert.strictEqual(st.picks.length, 3);
+  assert.deepStrictEqual(st.picks.slice(0, 2).map((p) => p.slug), slugs);
+  assert.ok(!slugs.includes(st.picks[2].slug));
+
+  // A new day gets new picks.
+  env.store.daily = { ...env.store.daily, date: "2000-01-01" };
+  st = await env.msg({ type: "getState" });
+  assert.ok(!st.picks.some((p) => slugs.includes(p.slug)));
 });
 
 test("SQL day: one database problem plus one LeetCode problem; both must be solved", async () => {
