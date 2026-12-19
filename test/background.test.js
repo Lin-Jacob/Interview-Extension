@@ -581,9 +581,10 @@ test("schedule settings are validated", async () => {
   const env = makeEnv();
   let st = await env.msg({ type: "saveSettings", settings: { schedule: ["leetcode"] } });
   assert.deepStrictEqual(st.settings.schedule, ["leetcode", "leetcode", "design", "leetcode", "design", "sql", "behavioral"]);
+  const before = st.today.type;
   st = await env.msg({ type: "saveSettings", settings: { schedule: Array(7).fill("behavioral") } });
-  assert.strictEqual(st.today.type, "leetcode", "today's task stays; the new schedule starts tomorrow");
-  assert.strictEqual(st.progress.type, "leetcode");
+  assert.strictEqual(st.today.type, before, "today's task stays; the new schedule starts tomorrow");
+  assert.strictEqual(st.progress.type, before);
   env.store.daily = { ...env.store.daily, date: "2000-01-01" };
   st = await env.msg({ type: "getState" });
   assert.strictEqual(st.today.type, "behavioral");
