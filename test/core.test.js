@@ -231,6 +231,24 @@ test("next lesson: first undone, low scores come back for review, then oldest", 
   assert.deepStrictEqual(Core.nextItem(items, all, now), { item: items[1], review: true });
 });
 
+test("failed behavioral question doesn't come back every week", () => {
+  const B = require("../lib/curriculum.js").BEHAVIORAL;
+  const week = 7 * 864e5;
+  let now = new Date(2026, 10, 29, 9).getTime(); // a Sunday
+  const log = {};
+  const seen = [];
+  for (let i = 0; i < 9; i++) {
+    const { item } = Core.nextBehavioral(log, now);
+    seen.push(item.id);
+    // Fails the first question every time, passes the rest.
+    (log[item.id] ||= []).push({ ts: now, score: item.id === B[0].id ? 0.4 : 0.8 });
+    now += week;
+  }
+  for (let i = 1; i < seen.length; i++) assert.notStrictEqual(seen[i], seen[i - 1], `week ${i + 1} repeats ${seen[i]}`);
+  assert.deepStrictEqual(seen.slice(0, 4), [B[0].id, B[1].id, B[2].id, B[0].id], "comes back after 2 new questions");
+  assert.strictEqual(seen.filter((id) => id === B[0].id).length, 3);
+});
+
 test("failed system design lesson: new lessons for two weeks, then it comes back", () => {
   const L = require("../lib/curriculum.js").DESIGN_LESSONS;
   const day = 864e5;
